@@ -5,9 +5,9 @@ import { useEffect, useRef } from "react";
 import "mapbox-gl/dist/mapbox-gl.css";
 
 import { MAPBOX_TOKEN } from "./mapbox-config";
-import { sampleCamera } from "./dive-clock";
+import { sampleCamera, type CameraSample } from "./dive-clock";
 import type { DiveClock } from "./dive-clock";
-import type { IntroConfig } from "./sea-intro-config";
+import { CUES, type IntroConfig } from "./sea-intro-config";
 
 type MapboxModule = typeof import("mapbox-gl");
 type MapboxMap = import("mapbox-gl").Map;
@@ -29,6 +29,7 @@ export interface MapState {
   lng: number;
   lat: number;
   ready: boolean;
+  hasImagery: boolean;
   autoSpin: boolean; // true while the idle auto-spin is actually turning
   autoSpinPauseReason: AutoSpinPauseReason;
   lastInteractionAt: number;
@@ -40,12 +41,11 @@ const RESUME_AFTER_MS = 3000;
 // Stratospheric Dawn surface. Pure Mapbox satellite imagery (satellite-v9: no
 // roads, boundaries, labels, POIs or transit) under a luminous cobalt-to-cyan
 // atmosphere. During the dive the camera is driven frame-by-frame from the
-// shared clock along the configured waypoints, and once the geographic zoom is
-// near its useful limit a container scale continues the apparent forward motion,
-// so the descent never visibly freezes before the water takes over.
+// shared clock, starting at the view the visitor last explored.
 
 type DawnGlobeProps = {
   clockRef: React.RefObject<DiveClock>;
+  departureRef: React.RefObject<CameraSample | null>;
   phase: "surface" | "diving";
   reducedMotion: boolean;
   isMobile: boolean;
@@ -62,13 +62,9 @@ type DawnGlobeProps = {
   autoSpinPauseReasonRef?: React.RefObject<AutoSpinPauseReason>;
 };
 
-function smoothstep(a: number, b: number, x: number) {
-  const t = Math.min(Math.max((x - a) / (b - a || 1), 0), 1);
-  return t * t * (3 - 2 * t);
-}
-
 export function DawnGlobe({
   clockRef,
+  departureRef,
   phase,
   reducedMotion,
   isMobile,
@@ -80,7 +76,10 @@ export function DawnGlobe({
   autoSpinPauseReasonRef,
 }: DawnGlobeProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<MapboxMap | null>(null);
+  const reducedRef = useRef(reducedMotion);
+  useEffect(() => { reducedRef.current = reducedMotion; }, [reducedMotion]);
+  const flightRef = useRef(config.flight);
+  useEffect(() => { flightRef.current = config.flight; }, [config.flight]);
   const phaseRef = useRef(phase);
   const onMapRef = useRef(onMap);
   useEffect(() => {
@@ -98,8 +97,8 @@ export function DawnGlobe({
     let map: MapboxMap | null = null;
     let raf = 0;
     let lastTs = 0;
-    const ax = config.scene.apertureCenter[0] * 100;
-    const ay = config.scene.apertureCenter[1] * 100;
+    let wasDiving = false;
+    let previousProgress = -1;
     // Stable shared-state object (its identity never changes), captured so the
     // cleanup does not read a ref during teardown.
     const mapStateObj = mapStateRef?.current ?? null;
@@ -178,7 +177,11 @@ export function DawnGlobe({
         return;
       }
 
-      mapRef.current = map;
+      map.on("sourcedata", (event) => {
+        if (mapStateObj && event.source?.type === "raster" && event.tile?.state === "loaded") {
+          mapStateObj.hasImagery = true;
+        }
+      });
 
       map.on("style.load", () => {
         if (!map) return;
@@ -198,6 +201,12 @@ export function DawnGlobe({
       map.on("load", () => {
         if (mapStateObj) mapStateObj.ready = true;
         onMapRef.current?.(map);
+        if (map && mapStateObj?.hasImagery && !reducedMotion) {
+          // Warm one shoreline view while the visitor explores. Mapbox keeps
+          // visible parent tiles until higher resolution imagery arrives.
+          const cam = sampleCamera(config.surface, config.flight, CUES.approach);
+          map.jumpTo({ ...cam, preloadOnly: true });
+        }
       });
 
       // Quiet Earth-style drag: grab / grabbing cursor, and every user gesture
@@ -233,20 +242,17 @@ export function DawnGlobe({
         const progress = clock ? clock.progress : 0;
 
         if (phaseRef.current === "diving") {
-          const cam = sampleCamera(config.cameraPath, progress);
-          map.jumpTo({
-            center: cam.center,
-            zoom: cam.zoom,
-            pitch: cam.pitch,
-            bearing: cam.bearing,
-          });
-          // Continue apparent forward motion past the geographic zoom limit by
-          // scaling the container toward the dive centre. Ramps in late so the
-          // descent keeps its velocity right through the surface crossing.
-          if (containerRef.current) {
-            const scale = 1 + 0.2 * smoothstep(0.6, 0.86, progress);
-            containerRef.current.style.transformOrigin = `${ax}% ${ay}%`;
-            containerRef.current.style.transform = `scale(${scale})`;
+          wasDiving = true;
+          if (!departureRef.current) {
+            map.stop();
+            departureRef.current = {
+              center: map.getCenter().toArray(),
+              zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing(),
+            };
+          }
+          if (clock.geographic && progress !== previousProgress) {
+            map.jumpTo(sampleCamera(departureRef.current, flightRef.current, progress));
+            previousProgress = progress;
           }
           pauseReasonRef.current = "diving";
           if (mapStateObj) {
@@ -254,13 +260,13 @@ export function DawnGlobe({
             mapStateObj.autoSpinPauseReason = "diving";
           }
         } else {
-          if (containerRef.current && containerRef.current.style.transform) {
-            containerRef.current.style.transform = "";
-          }
+          if (wasDiving && departureRef.current) map.jumpTo(departureRef.current);
+          wasDiving = false;
+          previousProgress = -1;
           const pinned = rotationPausedRef?.current ?? false;
           const idle = performance.now() - interactionRef.current > RESUME_AFTER_MS;
           let pauseReason: AutoSpinPauseReason = "none";
-          if (reducedMotion) pauseReason = "reduced-motion";
+          if (reducedRef.current) pauseReason = "reduced-motion";
           else if (pinned) pauseReason = "pinned";
           else if (document.hidden) pauseReason = "document-hidden";
           else if (gestureActive) pauseReason = "user-drag";
@@ -294,14 +300,16 @@ export function DawnGlobe({
         raf = requestAnimationFrame(frame);
       };
       raf = requestAnimationFrame(frame);
-    });
+    }).catch(() => { /* The static homepage remains available via Skip. */ });
 
     return () => {
       cancelled = true;
       if (raf) cancelAnimationFrame(raf);
-      mapRef.current = null;
       onMapRef.current?.(null);
-      if (mapStateObj) mapStateObj.ready = false;
+      if (mapStateObj) {
+        mapStateObj.ready = false;
+        mapStateObj.hasImagery = false;
+      }
       if (mapCanvas) mapCanvas.removeEventListener("pointerdown", onCanvasPointerDown);
       window.removeEventListener("pointerup", onCanvasPointerUp);
       window.removeEventListener("pointercancel", onCanvasPointerUp);
@@ -315,6 +323,7 @@ export function DawnGlobe({
     <div
       ref={containerRef}
       aria-hidden="true"
+      inert={phase === "diving"}
       className="absolute inset-0 h-full w-full"
     />
   );

@@ -1,326 +1,307 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-
-import type { DiveClock } from "./dive-clock";
-import type { IntroConfig } from "./sea-intro-config";
-
-// The dive transition, rebuilt as a top-down descent through a water surface.
-// There is NO horizon and NO idle cloud layer: at rest the scene is fully
-// transparent and only the globe shows. During the dive, water floods the
-// viewport radially from the dive aperture (the optical centre), refracts and
-// brightens, breaks with a cyan flare, then becomes an underwater volume with
-// rising bubbles, caustics and light shafts that darkens to the ParticleField
-// palette. The map stays visible beneath until the water is fully opaque.
-//
-// Lifecycle mirrors particle-field.tsx: dynamic three import, WebGL try/catch,
-// full disposal on unmount.
+import { useLayoutEffect, useRef, type RefObject } from "react";
+import { sampleWater, type DiveClock, type WaterSample } from "./dive-clock";
+import { CUES, type IntroConfig } from "./sea-intro-config";
 
 type ThreeModule = typeof import("three");
+type MapboxMap = import("mapbox-gl").Map;
+export type DrawDiveFrame = (progress: number, force?: boolean) => void;
 
-type Center = { x: number; y: number }; // normalised, screen space (y down)
-
-type DiveTransitionSceneProps = {
-  clockRef: React.RefObject<DiveClock>;
-  centerRef: React.RefObject<Center>;
-  reducedMotion: boolean;
-  config: IntroConfig;
-};
-
-const QUAD_VERT = /* glsl */ `
-  varying vec2 vUv;
+const SURFACE_VERTEX = /* glsl */ `
+  varying vec2 uvScreen;
   void main() {
-    vUv = uv;
-    gl_Position = vec4(position.xy, 0.0, 1.0);
+    uvScreen = uv;
+    gl_Position = vec4(position.xy, 0., 1.);
   }
 `;
 
-// One fragment shader covers approach, crossing and submersion, selected by
-// progress. Kept restrained: the flare is capped, tones stay in the deep-water
-// family, and there is never a flat black fade.
-const QUAD_FRAG = /* glsl */ `
-  precision highp float;
-  varying vec2 vUv;
-  uniform float uProgress;
-  uniform float uTime;
-  uniform float uAspect;
-  uniform vec2 uCenter;
-  uniform float uCross;
-  uniform vec3 uTurq;
-  uniform vec3 uDeep;
-  uniform vec3 uCyan;
-  uniform vec3 uSky;
+// A tilted lens meeting a swell. Before contact the facets reflect sky light.
+// At contact their normals refract one copy of the actual geographic frame.
+const SURFACE_FRAGMENT = /* glsl */ `
+  varying vec2 uvScreen;
+  uniform float aspect, approach, contact, distanceDown, seconds, bend;
+  uniform float hasCoast, coastScale;
+  uniform sampler2D coast;
+  uniform vec3 shallow, deep, light;
 
-  float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
-  float noise(vec2 p){
-    vec2 i=floor(p); vec2 f=fract(p);
-    vec2 u=f*f*(3.0-2.0*f);
-    return mix(mix(hash(i),hash(i+vec2(1.0,0.0)),u.x),
-               mix(hash(i+vec2(0.0,1.0)),hash(i+vec2(1.0,1.0)),u.x),u.y);
+  vec2 slope(vec2 p, float t) {
+    return vec2(
+      sin(p.x * 1.7 + p.y + sin(p.y * .8) + t) +
+        .33 * cos(p.x * 4.2 - p.y * 2.3 - t * .8),
+      cos(p.y * 2.3 - p.x * .9 + cos(p.x + t * .6)) +
+        .26 * sin(p.y * 5.1 + p.x * 1.8 + t)
+    );
   }
-  float fbm(vec2 p){
-    float v=0.0; float a=0.5;
-    for(int i=0;i<5;i++){ v+=a*noise(p); p*=2.0; a*=0.5; }
-    return v;
-  }
-
-  void main(){
-    float prog = clamp(uProgress, 0.0, 1.0);
-    if (prog < 0.46) { discard; } // surface state: globe only, no overlay
-
-    vec2 d2 = vUv - uCenter;
-    d2.x *= uAspect;
-    float dist = length(d2);
-    float maxR = length(vec2(uAspect, 1.0)) * 1.06;
-
-    // Water floods outward from the aperture centre (no horizon line), fully
-    // covering just before the map is removed at ~0.84.
-    float reach = smoothstep(0.46, 0.82, prog) * maxR;
-    float front = reach - dist; // >0 inside the water
-    float water = smoothstep(-0.04, 0.06, front);
-
-    // Concentric ripples expanding from the centre = downward descent.
-    float ripple = sin(dist * 26.0 - uTime * 5.0 - prog * 8.0) * 0.5 + 0.5;
-
-    float submer = smoothstep(uCross, 1.0, prog);
-    // Inherited downward velocity just after the crossing: a brief continued
-    // "fall" that decays over the submersion window (~0.84 -> 0.96).
-    float inherited = clamp(1.0 - (prog - 0.84) / 0.12, 0.0, 1.0) * step(uCross, prog);
-
-    // Base colour: shallow turquoise near the surface, deepening with descent.
-    vec3 col = mix(uTurq, uDeep, submer);
-    col += uCyan * ripple * 0.05 * (1.0 - submer);
-
-    // Caustics + light shafts once below the surface. The downward pan speeds up
-    // with the inherited velocity so the descent visibly continues underwater.
-    vec2 cuv = vUv * vec2(uAspect, 1.0);
-    float flow = uTime * 0.5 + inherited * 2.4;
-    float caustic = fbm(cuv * 6.0 - vec2(0.0, flow));
-    caustic = pow(caustic, 2.0);
-    col += uCyan * caustic * submer * (1.0 - smoothstep(0.95, 1.0, prog)) * 0.35;
-    float shafts = pow(0.5 + 0.5 * sin(vUv.x * 22.0 + uTime * 0.6), 3.0);
-    col += uCyan * shafts * (1.0 - vUv.y) * submer * 0.12;
-    // A subtle streak that rushes downward right after the crossing.
-    col += uCyan * inherited * smoothstep(0.4, 1.0, fract(vUv.y * 4.0 - flow)) * 0.06;
-
-    // Surface-break flare: a bright cyan ring riding the water front + a brief
-    // central bloom, at the moment of impact (~0.74 -> 0.86) while velocity
-    // continues. Capped so it never hard-flashes.
-    float breakPhase = smoothstep(0.74, 0.84, prog) * (1.0 - smoothstep(0.84, 0.94, prog));
-    float ring = exp(-pow((dist - reach) * 7.0, 2.0));
-    col += uCyan * ring * breakPhase * 0.6;
-    col += uSky * exp(-dist * 4.0) * breakPhase * 0.25;
-
-    // Deepen the edges as we sink.
-    col = mix(col, uDeep, smoothstep(0.4, 1.1, dist) * submer * 0.7);
-
-    // Opacity: transparent until water arrives, fully opaque before the map is
-    // removed, so the surface visibly replaces Mapbox (no black fade).
-    float opacity = smoothstep(0.46, 0.82, prog);
-    float alpha = clamp(water * opacity, 0.0, 1.0);
+  void main() {
+    vec2 uv = uvScreen;
+    vec2 view = (uv - .5) * vec2(aspect, 1.);
+    // Foreshorten the far ripples and enlarge the near ones on approach.
+    vec2 water = view / (.88 + .65 * uv.y) * mix(12., 4., approach);
+    vec2 n = slope(water, seconds * .8);
+    vec2 capillary = slope(water * 3.8 + n * .9, seconds * 1.1);
+    n += .16 * capillary;
+    float fold = .063 * n.y + .04 * sin(view.x * 5. + n.x + seconds);
+    float surface = mix(-.29, 1.32, contact) + fold - .09 * view.x / max(aspect, 1.);
+    float below = surface - uv.y;
+    float wet = smoothstep(-.018, .028, below);
+    float lip = exp(-abs(below) * 70.);
+    float meniscus = exp(-abs(below - .026 - .008 * capillary.y) * 110.);
+    float facet = smoothstep(.28, 1.18, n.y * .75 + n.x * .34);
+    float skin = (1. - distanceDown) * approach;
+    vec2 coastUV = .5 + (uv - .5) / coastScale + bend * n * (lip + .18) * skin;
+    vec3 river = texture2D(coast, clamp(coastUV, .001, .999)).rgb;
+    vec3 volume = mix(shallow, deep, distanceDown);
+    // Surface light is strongest above and to the left. The angular bands
+    // move upward as the camera sinks, losing contrast with depth.
+    float sun = exp(-length((uv - vec2(.28, 1.18)) * vec2(aspect, 1.)) * 1.8);
+    float angle = (uv.x - .28) * aspect / (1.48 - uv.y);
+    float ribbons = sin(angle * 15. + n.x * .34 - distanceDown)
+                  + .48 * sin(angle * 31. - seconds * .28 + capillary.y * .22);
+    float shaft = smoothstep(-.42, 1.34, ribbons);
+    volume += light * sun * (.04 + .32 * shaft * shaft) * (1. - distanceDown);
+    volume = mix(volume, river, hasCoast * (1. - contact) * (.74 + .18 * lip));
+    vec3 col = mix(shallow, volume, wet);
+    col *= 1. - .27 * meniscus * skin;
+    col += light * (facet * .055 + lip * (.09 + .24 * facet)) * skin;
+    float alpha = max(approach * (.06 + .17 * facet) * (1. - wet), wet);
     gl_FragColor = vec4(col, alpha);
+    #include <colorspace_fragment>
   }
 `;
 
-const BUBBLE_VERT = /* glsl */ `
-  attribute float aSize;
-  attribute float aPhase;
-  uniform float uTime;
-  uniform float uRise;
-  varying float vFade;
-  void main(){
-    // Screen-space points (ortho clip space). Rise upward, wrap top to bottom.
-    float y = mod(position.y + uTime * uRise + aPhase * 2.0, 2.4) - 1.2;
-    float x = position.x + sin(uTime * 0.6 + aPhase * 6.28) * 0.02;
-    gl_Position = vec4(x, y, 0.0, 1.0);
-    gl_PointSize = aSize;
-    vFade = smoothstep(1.1, 0.6, abs(y));
+const BUBBLE_VERTEX = /* glsl */ `
+  attribute float seed;
+  uniform float travel, velocity, seconds, diameter, aspect, contact;
+  varying float stretch, gleam;
+  void main() {
+    float near = position.z;
+    vec2 p = position.xy;
+    p.x += .022 / aspect * sin(seed * 30. + seconds * 2.);
+    p.x *= 1. + travel * near * .24;
+    p.y += travel * (.34 + near * 1.18);
+    gl_Position = vec4(p, 0., 1.);
+    gl_PointSize = diameter * (.16 + near * near * near * 1.5);
+    stretch = 1. + velocity * near * abs(p.x) * 1.7;
+    // Air is visible only on the wet side, with a few droplets ahead of the lip.
+    float waterline = mix(-1.58, 1.64, contact) + .12 * sin(p.x * 4. + seconds);
+    gleam = (.3 + .7 * near) * (1. - smoothstep(waterline, waterline + .18 * seed, p.y));
+  }
+`;
+const BUBBLE_FRAGMENT = /* glsl */ `
+  uniform float opacity;
+  uniform vec3 light;
+  varying float stretch, gleam;
+  void main() {
+    vec2 d = (gl_PointCoord - .5) * 2.;
+    d.x *= stretch;
+    float r = length(d);
+    if (r > 1.) discard;
+    float rim = smoothstep(.45, .84, r) * (1. - smoothstep(.84, 1., r));
+    float glint = exp(-5. * length(d - vec2(-.34, -.60)));
+    gl_FragColor = vec4(light, opacity * gleam * (.055 + rim * .57 + glint * .9));
+    #include <colorspace_fragment>
   }
 `;
 
-const BUBBLE_FRAG = /* glsl */ `
-  precision highp float;
-  uniform float uOpacity;
-  uniform vec3 uColor;
-  varying float vFade;
-  void main(){
-    vec2 c = gl_PointCoord - vec2(0.5);
-    float r = length(c);
-    if (r > 0.5) discard;
-    float ring = smoothstep(0.5, 0.4, r) * (0.4 + 0.6 * smoothstep(0.15, 0.45, r));
-    gl_FragColor = vec4(uColor, ring * uOpacity * vFade);
+function makeOptics(
+  T: ThreeModule, canvas: HTMLCanvasElement, water: IntroConfig["water"],
+  mapRef: RefObject<MapboxMap | null>,
+) {
+  const renderer = new T.WebGLRenderer({ canvas, alpha: true, antialias: false, depth: false });
+  const scene = new T.Scene();
+  const camera = new T.Camera();
+  const coastCanvas = document.createElement("canvas");
+  const coast = new T.CanvasTexture(coastCanvas);
+  coast.colorSpace = T.SRGBColorSpace;
+  coast.generateMipmaps = false;
+  coast.minFilter = T.LinearFilter;
+
+  const uniforms = {
+    aspect: { value: 1 }, approach: { value: 0 }, contact: { value: 0 },
+    distanceDown: { value: 0 }, seconds: { value: 0 }, bend: { value: water.refraction },
+    hasCoast: { value: 0 }, coastScale: { value: 1 }, coast: { value: coast },
+    shallow: { value: new T.Color(water.shallow) }, deep: { value: new T.Color(water.deep) },
+    light: { value: new T.Color(water.light) },
+  };
+  const surface = new T.Mesh(new T.PlaneGeometry(2, 2), new T.ShaderMaterial({
+    vertexShader: SURFACE_VERTEX, fragmentShader: SURFACE_FRAGMENT, uniforms,
+    transparent: true, depthWrite: false, depthTest: false,
+  }));
+  surface.frustumCulled = false;
+  scene.add(surface);
+
+  // Fixed seeds keep the air pocket in the same place when scrubbing or replaying.
+  const positions = new Float32Array(water.bubbleCount * 3);
+  const seeds = new Float32Array(water.bubbleCount);
+  let seed = 271;
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < seeds.length; i++) {
+    const side = i % 2 ? 1 : -1;
+    positions[3 * i] = side * Math.sqrt(random());
+    positions[3 * i + 1] = random() * 2.9 - 2;
+    positions[3 * i + 2] = random();
+    seeds[i] = random();
   }
-`;
-
-function initScene(
-  THREE: ThreeModule,
-  canvas: HTMLCanvasElement,
-  config: IntroConfig,
-  clockRef: React.RefObject<DiveClock>,
-  centerRef: React.RefObject<Center>,
-  reducedMotion: boolean,
-): () => void {
-  let renderer: import("three").WebGLRenderer;
-  try {
-    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
-  } catch {
-    return () => {};
-  }
-
-  const sizeOf = () => ({
-    w: canvas.clientWidth || window.innerWidth,
-    h: canvas.clientHeight || window.innerHeight,
-  });
-  let { w, h } = sizeOf();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, reducedMotion ? 1.5 : 2));
-  renderer.setSize(w, h, false);
-  renderer.setClearColor(0x000000, 0);
-  renderer.autoClear = true;
-
-  const scene = new THREE.Scene();
-  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-
-  const quadGeo = new THREE.PlaneGeometry(2, 2);
-  const quadMat = new THREE.ShaderMaterial({
-    vertexShader: QUAD_VERT,
-    fragmentShader: QUAD_FRAG,
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-    uniforms: {
-      uProgress: { value: 0 },
-      uTime: { value: 0 },
-      uAspect: { value: w / h },
-      uCenter: { value: new THREE.Vector2(0.5, 0.42) },
-      uCross: { value: config.scene.crossProgress },
-      uTurq: { value: new THREE.Color(config.colors.surfaceTurquoise) },
-      uDeep: { value: new THREE.Color(config.colors.deepWater) },
-      uCyan: { value: new THREE.Color(config.colors.caustic) },
-      uSky: { value: new THREE.Color(config.colors.skyCobalt) },
-    },
-  });
-  const quad = new THREE.Mesh(quadGeo, quadMat);
-  scene.add(quad);
-
-  // ── rising bubbles (screen space) ──
-  const count = config.bubbles.count;
-  const pos = new Float32Array(count * 3);
-  const size = new Float32Array(count);
-  const phase = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    pos[i * 3 + 0] = Math.random() * 2 - 1;
-    pos[i * 3 + 1] = Math.random() * 2 - 1;
-    pos[i * 3 + 2] = 0;
-    size[i] = config.bubbles.size * (0.6 + Math.random()) * (window.devicePixelRatio > 1 ? 1.4 : 1);
-    phase[i] = Math.random();
-  }
-  const bubbleGeo = new THREE.BufferGeometry();
-  bubbleGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-  bubbleGeo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
-  bubbleGeo.setAttribute("aPhase", new THREE.BufferAttribute(phase, 1));
-  const bubbleMat = new THREE.ShaderMaterial({
-    vertexShader: BUBBLE_VERT,
-    fragmentShader: BUBBLE_FRAG,
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    uniforms: {
-      uTime: { value: 0 },
-      uRise: { value: 0.18 },
-      uOpacity: { value: 0 },
-      uColor: { value: new THREE.Color(config.colors.caustic) },
-    },
-  });
-  const bubbles = new THREE.Points(bubbleGeo, bubbleMat);
+  const geometry = new T.BufferGeometry();
+  geometry.setAttribute("position", new T.BufferAttribute(positions, 3));
+  geometry.setAttribute("seed", new T.BufferAttribute(seeds, 1));
+  const air = {
+    travel: { value: 0 }, velocity: { value: 0 }, opacity: { value: 0 },
+    diameter: { value: water.bubbleSize }, aspect: uniforms.aspect,
+    seconds: uniforms.seconds, contact: uniforms.contact, light: uniforms.light,
+  };
+  const bubbles = new T.Points(geometry, new T.ShaderMaterial({
+    vertexShader: BUBBLE_VERTEX, fragmentShader: BUBBLE_FRAGMENT, uniforms: air,
+    transparent: true, depthWrite: false, depthTest: false,
+  }));
+  bubbles.frustumCulled = false;
+  bubbles.renderOrder = 1;
   scene.add(bubbles);
 
-  const start = performance.now();
-  let raf = 0;
-
-  const render = () => {
-    const clock = clockRef.current;
-    const progress = clock ? clock.progress : 0;
-    const time = reducedMotion ? 0 : (performance.now() - start) / 1000;
-    const c = centerRef.current ?? { x: 0.5, y: 0.58 };
-
-    quadMat.uniforms.uProgress.value = progress;
-    quadMat.uniforms.uTime.value = time;
-    // Convert screen-space (y down) centre to uv space (y up).
-    (quadMat.uniforms.uCenter.value as import("three").Vector2).set(c.x, 1 - c.y);
-
-    const submer = Math.max(
-      0,
-      Math.min(1, (progress - config.scene.crossProgress) / (1 - config.scene.crossProgress)),
-    );
-    // Bubbles rush past faster right after the crossing (inherited downward
-    // velocity) and settle as we reach the deep.
-    const inherited =
-      progress > config.scene.crossProgress
-        ? Math.max(0, Math.min(1, 1 - (progress - 0.84) / 0.12))
-        : 0;
-    bubbleMat.uniforms.uTime.value = time;
-    bubbleMat.uniforms.uRise.value = 0.18 + inherited * 0.7;
-    bubbleMat.uniforms.uOpacity.value = submer * (1 - Math.max(0, (progress - 0.97) / 0.03)) * 0.85;
-
-    renderer.render(scene, camera);
+  let capturedZoom = 0;
+  let pendingMap: MapboxMap | null = null;
+  const capture = () => {
+    const map = pendingMap;
+    pendingMap = null;
+    if (!map) return;
+    // Read during Mapbox's render event, before its drawing buffer is cleared.
+    // A single small texture avoids copying the map between GPUs every frame.
+    try {
+      const source = map.getCanvas();
+      coastCanvas.width = Math.min(source.width, water.captureWidth);
+      coastCanvas.height = Math.max(1, Math.round(coastCanvas.width * source.height / source.width));
+      const ctx = coastCanvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(source, 0, 0, coastCanvas.width, coastCanvas.height);
+      coast.needsUpdate = true;
+      capturedZoom = map.getZoom();
+      uniforms.hasCoast.value = 1;
+      renderer.render(scene, camera);
+    } catch { /* Procedural water also works without readable imagery. */ }
   };
-
-  const loop = () => {
-    if (!document.hidden) render();
-    raf = requestAnimationFrame(loop);
+  const cancelCapture = () => {
+    pendingMap?.off("render", capture);
+    pendingMap = null;
   };
-  if (reducedMotion) render();
-  else raf = requestAnimationFrame(loop);
-
-  const onResize = () => {
-    ({ w, h } = sizeOf());
+  function resize() {
+    const { clientWidth: w, clientHeight: h } = canvas;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, water.pixelRatioCap));
     renderer.setSize(w, h, false);
-    quadMat.uniforms.uAspect.value = w / h;
-    if (reducedMotion) render();
-  };
-  window.addEventListener("resize", onResize);
+    uniforms.aspect.value = w / Math.max(1, h);
+    air.diameter.value = water.bubbleSize * renderer.getPixelRatio();
+  }
+  resize();
+  renderer.compile(scene, camera);
 
-  return () => {
-    if (raf) cancelAnimationFrame(raf);
-    window.removeEventListener("resize", onResize);
-    quadGeo.dispose();
-    bubbleGeo.dispose();
-    quadMat.dispose();
-    bubbleMat.dispose();
-    renderer.dispose();
+  return {
+    resize,
+    draw(p: number, w: WaterSample, seconds: number) {
+      const map = mapRef.current;
+      if (p < CUES.contactStart || p >= CUES.covered) {
+        cancelCapture();
+        uniforms.hasCoast.value = 0;
+      } else if (map && !pendingMap && !uniforms.hasCoast.value) {
+        pendingMap = map;
+        map.once("render", capture);
+        map.triggerRepaint();
+      }
+      if (map && uniforms.hasCoast.value) {
+        uniforms.coastScale.value = 2 ** (map.getZoom() - capturedZoom);
+      }
+      uniforms.approach.value = w.approach;
+      uniforms.contact.value = w.contact;
+      uniforms.distanceDown.value = w.distance;
+      uniforms.seconds.value = seconds;
+      air.travel.value = w.distance;
+      air.velocity.value = w.velocity;
+      air.opacity.value = Math.sin(w.contact * Math.PI / 2) * (1 - .55 * w.distance);
+      renderer.render(scene, camera);
+    },
+    dispose() {
+      cancelCapture();
+      surface.geometry.dispose();
+      surface.material.dispose();
+      geometry.dispose();
+      bubbles.material.dispose();
+      coast.dispose();
+      renderer.dispose();
+      renderer.forceContextLoss();
+    },
   };
 }
 
-export function DiveTransitionScene({
-  clockRef,
-  centerRef,
-  reducedMotion,
-  config,
-}: DiveTransitionSceneProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+type Props = {
+  config: IntroConfig;
+  clockRef: RefObject<DiveClock>;
+  mapRef: RefObject<MapboxMap | null>;
+  drawRef: RefObject<DrawDiveFrame | null>;
+};
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    let cancelled = false;
-    let cleanup = () => {};
-    import("three").then((THREE) => {
-      if (cancelled || !canvasRef.current) return;
-      cleanup = initScene(THREE, canvasRef.current, config, clockRef, centerRef, reducedMotion);
-    });
-    return () => {
-      cancelled = true;
-      cleanup();
+export function DiveTransitionScene({ config, clockRef, mapRef, drawRef }: Props) {
+  const layer = useRef<HTMLDivElement>(null);
+  const backing = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+
+  useLayoutEffect(() => {
+    const host = layer.current;
+    const fog = backing.current;
+    const lens = canvas.current;
+    if (!host || !fog || !lens) return;
+    let active = true;
+    let contextLost = false;
+    let optics: ReturnType<typeof makeOptics> | undefined;
+    let last = -1;
+    const draw: DrawDiveFrame = (p, force = false) => {
+      if (p === last && !force) return;
+      last = p;
+      const w = sampleWater(p);
+      // This backing reaches alpha 1 even if the GPU or its chunk is unavailable.
+      const useOptics = optics && !contextLost;
+      fog.style.opacity = String(useOptics ? w.cover ** 3 : w.cover);
+      if (!useOptics) fog.style.setProperty("--sky-light", `${(1 - w.distance) * 100}%`);
+      host.style.opacity = String(1 - w.reveal);
+      lens.style.visibility = p <= CUES.approach ? "hidden" : "visible";
+      if (useOptics && p > CUES.approach) optics?.draw(p, w, clockRef.current.elapsedMs / 1000);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const redraw = () => draw(clockRef.current.progress, true);
+    const resize = () => { optics?.resize(); redraw(); };
+    const lost = () => {
+      contextLost = true;
+      lens.style.display = "none";
+      redraw();
+    };
+    drawRef.current = draw;
+    redraw();
+    import("three").then((T) => {
+      // An exceptionally late chunk must not change the medium halfway
+      // through a live crossing. Paused debug seeks can still inspect it.
+      const clock = clockRef.current;
+      if (!active || (!clock.paused && clock.progress >= CUES.contactStart)) return;
+      optics = makeOptics(T, lens, config.water, mapRef);
+      redraw();
+    }).catch(() => { /* The same clock still composites the CSS water. */ });
+    window.addEventListener("resize", resize);
+    lens.addEventListener("webglcontextlost", lost);
+    return () => {
+      active = false;
+      drawRef.current = null;
+      window.removeEventListener("resize", resize);
+      lens.removeEventListener("webglcontextlost", lost);
+      optics?.dispose();
+    };
+  }, [clockRef, config, drawRef, mapRef]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-0 h-full w-full"
-    />
+    <div ref={layer} aria-hidden="true" className="pointer-events-none absolute inset-0 z-20">
+      <div ref={backing} className="absolute inset-0 opacity-0" style={{
+        backgroundColor: config.water.deep,
+        backgroundImage: `linear-gradient(155deg, color-mix(in srgb, ${config.water.shallow} var(--sky-light, 100%), ${config.water.deep}), ${config.water.deep} 85%)`,
+      }} />
+      <canvas ref={canvas} className="absolute inset-0 h-full w-full" />
+    </div>
   );
 }

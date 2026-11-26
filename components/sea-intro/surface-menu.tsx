@@ -7,7 +7,6 @@ import { LanguageSwitcher } from "@/components/language-switcher";
 import { Link } from "@/i18n/navigation";
 
 import { DiveAperture } from "./dive-aperture";
-import type { ApertureCenter } from "./dive-aperture";
 
 // The surface presents as a quiet title menu over the dawn globe, not a HUD and
 // not a generic CTA. Newsreader + IBM Plex Sans only, sentence case, normal
@@ -15,7 +14,7 @@ import type { ApertureCenter } from "./dive-aperture";
 // visually subordinate beneath it.
 
 type SurfaceMenuProps = {
-  onDive: (center: ApertureCenter) => void;
+  onDive: () => void;
   onSkip: () => void;
   disabled: boolean;
 };

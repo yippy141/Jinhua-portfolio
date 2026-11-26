@@ -151,7 +151,7 @@ html:lang(zh-Hans) :is(i, em, .italic) {
   }
 }
 
-/* Dive aperture: a slow idle waterline breath, and the outward ripple on dive. */
+/* Idle waterline on the dive button. */
 @keyframes seaAperturePulse {
   0%,
   100% {
@@ -161,17 +161,6 @@ html:lang(zh-Hans) :is(i, em, .italic) {
   50% {
     transform: scale(1.05);
     opacity: 1;
-  }
-}
-
-@keyframes seaApertureRipple {
-  from {
-    transform: scale(0.7);
-    opacity: 0.85;
-  }
-  to {
-    transform: scale(9);
-    opacity: 0;
   }
 }
 

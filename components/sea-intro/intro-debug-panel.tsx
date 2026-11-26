@@ -2,12 +2,12 @@
 
 import { useEffect, useState } from "react";
 
-import { phaseAtProgress, phaseStart } from "./dive-clock";
+import { sampleWater } from "./dive-clock";
 import type { DiveClock } from "./dive-clock";
 import type { MapState } from "./dawn-globe";
 import type { BeaconState } from "./life-anchors";
 import { AMBIENT_THOUGHT_DEBUG_KEY } from "@/data/ambient-thoughts";
-import { DIVE_TARGETS, type DiveTargetId } from "./sea-intro-config";
+import { CUES, DIVE_TARGETS, type DiveTargetId } from "./sea-intro-config";
 import type { IntroState } from "./use-sea-intro-state";
 
 // Development-only tuning surface, enabled with ?introDebug=1. Intentionally
@@ -23,13 +23,11 @@ type IntroDebugPanelProps = {
   paused: boolean;
   diveTarget: DiveTargetId;
   introState: IntroState;
+  mapMounted: boolean;
   diveTransitionMounted: boolean;
   particleFieldMounted: boolean;
   ambientThoughtLayerMounted: boolean;
   ambientThoughtReducedMotion: boolean;
-  occludeProgress: number;
-  crossProgress: number;
-  depthsRevealProgress: number;
   onRestart: () => void;
   onSurface: () => void;
   onDepths: () => void;
@@ -38,17 +36,13 @@ type IntroDebugPanelProps = {
   onSetTarget: (id: DiveTargetId) => void;
 };
 
-const JUMPS: { label: string; progress: number }[] = [
-  { label: "Atmosphere", progress: phaseStart("atmosphere") },
-  { label: "Approach", progress: phaseStart("water-approach") },
-  { label: "Crossing", progress: phaseStart("water-crossing") },
-  { label: "Underwater", progress: phaseStart("submersion") },
+const JUMPS = [
+  { label: "Atmosphere", progress: CUES.atmosphere },
+  { label: "Approach", progress: CUES.approach },
+  { label: "Crossing", progress: CUES.crossing },
+  { label: "Underwater", progress: CUES.covered },
+  { label: "Arrival", progress: CUES.reveal },
 ];
-
-function smoothstep(a: number, b: number, x: number) {
-  const t = Math.min(Math.max((x - a) / (b - a || 1), 0), 1);
-  return t * t * (3 - 2 * t);
-}
 
 export function IntroDebugPanel({
   clockRef,
@@ -58,13 +52,11 @@ export function IntroDebugPanel({
   paused,
   diveTarget,
   introState,
+  mapMounted,
   diveTransitionMounted,
   particleFieldMounted,
   ambientThoughtLayerMounted,
   ambientThoughtReducedMotion,
-  occludeProgress,
-  crossProgress,
-  depthsRevealProgress,
   onRestart,
   onSurface,
   onDepths,
@@ -80,6 +72,7 @@ export function IntroDebugPanel({
     lng: 0,
     lat: 0,
     ready: false,
+    hasImagery: false,
     autoSpin: false,
     autoSpinPauseReason: "none",
     lastInteractionAt: -Infinity,
@@ -96,7 +89,6 @@ export function IntroDebugPanel({
   }>({ activeCount: 0, seed: null });
 
   useEffect(() => {
-    let raf = 0;
     const tick = () => {
       const c = clockRef.current;
       if (c) setProgress(c.progress);
@@ -125,23 +117,21 @@ export function IntroDebugPanel({
       } catch {
         setAmbientThoughtDebug({ activeCount: 0, seed: null });
       }
-      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const timer = window.setInterval(tick, 80);
+    return () => window.clearInterval(timer);
   }, [clockRef, mapStateRef, mapRemovedAtRef, beaconStateRef, ambientThoughtLayerMounted]);
 
-  const phase = phaseAtProgress(progress);
-  const occlusion = Math.round(smoothstep(0.46, occludeProgress, progress) * 100);
-  const inherited =
-    progress > crossProgress
-      ? Math.round(Math.max(0, Math.min(1, 1 - (progress - 0.84) / 0.12)) * 100)
-      : 0;
+  const phase = introState === "diving"
+    ? JUMPS.filter((cue) => cue.progress <= progress).at(-1)?.label ?? "Descent"
+    : introState;
+  const water = sampleWater(progress);
+  const occlusion = Math.round(water.cover * 100);
+  const inherited = progress >= CUES.crossing ? Math.round(water.velocity * 100) : 0;
   const lastInteraction =
     lastInteractionAgeMs === null
       ? "never"
       : `${lastInteractionAgeMs.toFixed(0)}ms ago`;
-  void depthsRevealProgress;
 
   const btn =
     "rounded border border-white/25 px-2 py-1 text-[11px] text-white/90 hover:bg-white/15";
@@ -170,7 +160,7 @@ export function IntroDebugPanel({
         <br />
         occlusion <span className="text-white">{occlusion}%</span> · removed{" "}
         <span className="text-white">
-          {occlusion >= 100 ? (removedAt === null ? "true" : `true (${removedAt}ms)`) : "false"}
+          {mapMounted ? "false" : removedAt === null ? "true" : `true (${removedAt}ms)`}
         </span>
         <br />
         inherited vel <span className="text-white">{inherited}%</span>

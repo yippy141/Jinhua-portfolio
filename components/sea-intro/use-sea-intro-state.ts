@@ -53,9 +53,9 @@ function hasWebGL(): boolean {
   if (typeof document === "undefined") return false;
   try {
     const canvas = document.createElement("canvas");
-    return Boolean(
-      canvas.getContext("webgl2") || canvas.getContext("webgl"),
-    );
+    const gl = canvas.getContext("webgl2");
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    return Boolean(gl);
   } catch {
     return false;
   }
@@ -171,7 +171,13 @@ export function useSeaIntroState(): SeaIntroController {
       dispatch({ type: "RESOLVE", state: nextState });
     });
 
-    return () => cancelAnimationFrame(raf);
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReducedMotion(motion.matches);
+    motion.addEventListener("change", update);
+    return () => {
+      cancelAnimationFrame(raf);
+      motion.removeEventListener("change", update);
+    };
   }, []);
 
   const dive = useCallback(() => dispatch({ type: "DIVE" }), []);

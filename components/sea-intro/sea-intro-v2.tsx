@@ -10,7 +10,7 @@ import {
 import type { Locale } from "@/i18n/routing";
 import { DawnGlobe } from "./dawn-globe";
 import type { AutoSpinPauseReason, MapState } from "./dawn-globe";
-import { DiveTransitionScene } from "./dive-transition-scene";
+import { DiveTransitionScene, type DrawDiveFrame } from "./dive-transition-scene";
 import { HomeScene } from "./home-scene";
 import { IntroDebugPanel } from "./intro-debug-panel";
 import { LifeAnchors } from "./life-anchors";
@@ -18,9 +18,9 @@ import type { BeaconState } from "./life-anchors";
 import { SurfaceMenu } from "./surface-menu";
 import { VisitedCityDots } from "./visited-city-dots";
 import { createDiveClock } from "./dive-clock";
-import type { DiveClock } from "./dive-clock";
-import type { ApertureCenter } from "./dive-aperture";
+import type { CameraSample, DiveClock } from "./dive-clock";
 import {
+  CUES,
   DEFAULT_DIVE_TARGET,
   resolveConfig,
   type DiveTargetId,
@@ -76,10 +76,12 @@ export function SeaIntroV2() {
     };
   }, []);
 
-  const config = useMemo(
+  const surfaceConfig = useMemo(
     () => resolveConfig(isMobile, diveTarget),
     [isMobile, diveTarget],
   );
+  const [flightConfig, setFlightConfig] = useState(surfaceConfig);
+  const config = state === "diving" ? flightConfig : surfaceConfig;
   const localizedLifeAnchors = useMemo(
     () => getLocalizedLifeAnchors(locale),
     [locale],
@@ -98,6 +100,7 @@ export function SeaIntroV2() {
     lng: 0,
     lat: 0,
     ready: false,
+    hasImagery: false,
     autoSpin: false,
     autoSpinPauseReason: "none",
     lastInteractionAt: -Infinity,
@@ -119,18 +122,12 @@ export function SeaIntroV2() {
     clockRef.current.durationMs = config.timing.totalMs;
   }, [config.timing.totalMs]);
 
-  // Optical centre of the dive, set from the aperture on activation.
-  const centerRef = useRef<ApertureCenter>({
-    x: config.scene.apertureCenter[0],
-    y: config.scene.apertureCenter[1],
-  });
-
-  // ── derived layer flags (set only on threshold change) ──
+  const departureRef = useRef<CameraSample | null>(null);
+  const skipRef = useRef<HTMLButtonElement>(null);
+  const drawRef = useRef<DrawDiveFrame | null>(null);
   const [mapOccluded, setMapOccluded] = useState(false);
   const [paused, setPaused] = useState(false);
   const mapOccludedRef = useRef(false);
-  const depthsRevealedRef = useRef(false);
-
   const arrivalRef = useRef<Arrival>("none");
   const [arrival, setArrival] = useState<Arrival>("none");
 
@@ -152,48 +149,64 @@ export function SeaIntroV2() {
   // resolves to the depths when the dive completes (never auto-finishes in debug).
   useEffect(() => {
     if (state !== "diving") return;
+    if (reducedMotion) {
+      finishDive();
+      return;
+    }
     const clock = clockRef.current;
-    clock.running = true;
     let raf = 0;
     let last = performance.now();
+    let waitMs = 0;
+    if (!debug) skipRef.current?.focus({ preventScroll: true });
+    const resume = () => { last = performance.now(); };
     const step = (now: number) => {
-      const dt = Math.min(now - last, 64);
+      const dt = Math.max(0, now - last);
       last = now;
-      if (!clock.paused) {
+      if (!document.hidden && !clock.paused) {
+        // Allow a cold globe a short grace period. If satellite tiles never
+        // arrive, enter the water from the last surface view without flying
+        // over empty tiles. Skip stays available during the wait.
+        if (clock.elapsedMs === 0 && !mapStateRef.current.hasImagery && !debug) {
+          waitMs += dt;
+          if (waitMs < config.timing.tileGraceMs) {
+            raf = requestAnimationFrame(step);
+            return;
+          }
+          if (!mapRef.current) {
+            finishDive();
+            return;
+          }
+          clock.geographic = false;
+          clock.elapsedMs = CUES.approach * clock.durationMs;
+        }
         clock.elapsedMs = Math.min(clock.elapsedMs + dt, clock.durationMs);
         clock.progress = clock.elapsedMs / clock.durationMs;
       }
-      const occluded = clock.progress >= config.timing.occludeProgress;
+      // Paint the guaranteed opaque backing before scheduling map disposal.
+      drawRef.current?.(clock.progress);
+      const occluded = clock.progress >= CUES.covered;
       if (mapOccludedRef.current !== occluded) {
         mapOccludedRef.current = occluded;
         setMapOccluded(occluded);
       }
-      // The map is removed (DawnGlobe unmounts) the instant it is fully occluded.
-      if (occluded && mapRemovedAtRef.current === null && diveStartRef.current > 0) {
-        mapRemovedAtRef.current = Math.round(performance.now() - diveStartRef.current);
-      }
-      const revealed = clock.progress >= config.timing.depthsRevealProgress;
-      if (depthsRevealedRef.current !== revealed) {
-        depthsRevealedRef.current = revealed;
-      }
       if (clock.progress >= 1 && !clock.paused && !debug) {
         finishDive();
-        clock.running = false;
         return;
       }
       raf = requestAnimationFrame(step);
     };
+    document.addEventListener("visibilitychange", resume);
     raf = requestAnimationFrame(step);
     return () => {
       cancelAnimationFrame(raf);
-      clock.running = false;
+      document.removeEventListener("visibilitychange", resume);
     };
-  }, [state, config.timing.occludeProgress, config.timing.depthsRevealProgress, debug, finishDive]);
+  }, [state, config.timing.tileGraceMs, debug, reducedMotion, finishDive]);
 
   // Move focus into the depths hero after a real transition.
   useEffect(() => {
     if (state === "depths" && arrivalRef.current !== "none") {
-      document.getElementById("sea-depths-hero")?.focus();
+      document.getElementById("sea-depths-hero")?.focus({ preventScroll: true });
     }
   }, [state]);
 
@@ -204,7 +217,7 @@ export function SeaIntroV2() {
     c.paused = false;
     setPaused(false);
     mapOccludedRef.current = false;
-    depthsRevealedRef.current = false;
+    c.geographic = true;
     setMapOccluded(false);
     mapRemovedAtRef.current = null;
   };
@@ -225,8 +238,9 @@ export function SeaIntroV2() {
   };
 
   // ── user actions ──
-  const handleDive = (center?: ApertureCenter) => {
-    if (center) centerRef.current = center;
+  const handleDive = () => {
+    departureRef.current = null;
+    setFlightConfig(surfaceConfig);
     if (reducedMotion) {
       arrivalRef.current = "reduced";
       setArrival("reduced");
@@ -265,20 +279,18 @@ export function SeaIntroV2() {
     c.elapsedMs = c.progress * c.durationMs;
     c.paused = true;
     setPaused(true);
-    const occluded = c.progress >= config.timing.occludeProgress;
-    const revealed = c.progress >= config.timing.depthsRevealProgress;
+    const occluded = c.progress >= CUES.covered;
+    drawRef.current?.(c.progress);
     mapOccludedRef.current = occluded;
-    depthsRevealedRef.current = revealed;
     setMapOccluded(occluded);
     arrivalRef.current = "dive";
     setArrival("dive");
-    if (state !== "diving") intro.force("diving");
-  };
-  const debugRestart = () => {
-    arrivalRef.current = "none";
-    setArrival("none");
-    resetClock();
-    intro.force("surface");
+    if (state !== "diving") {
+      departureRef.current = null;
+      diveStartRef.current = performance.now();
+      setFlightConfig(surfaceConfig);
+      intro.force("diving");
+    }
   };
   const debugSurface = () => {
     arrivalRef.current = "none";
@@ -299,7 +311,8 @@ export function SeaIntroV2() {
 
   const showSurfaceOrDive = state === "surface" || state === "diving";
   const showDiveTransition = state === "diving";
-  const showDepthsLayer = state === "depths";
+  const showDepthsLayer = state === "depths" || state === "diving";
+  const startDepthsParticles = introCapable && (state === "depths" || mapOccluded);
 
   const debugPanel = debug ? (
     <IntroDebugPanel
@@ -310,14 +323,12 @@ export function SeaIntroV2() {
       paused={paused}
       diveTarget={diveTarget}
       introState={state}
+      mapMounted={showSurfaceOrDive && !mapOccluded}
       diveTransitionMounted={showDiveTransition}
-      particleFieldMounted={showDepthsLayer}
-      ambientThoughtLayerMounted={showDepthsLayer}
+      particleFieldMounted={startDepthsParticles && !isMobile}
+      ambientThoughtLayerMounted={state === "depths"}
       ambientThoughtReducedMotion={reducedMotion}
-      occludeProgress={config.timing.occludeProgress}
-      crossProgress={config.scene.crossProgress}
-      depthsRevealProgress={config.timing.depthsRevealProgress}
-      onRestart={debugRestart}
+      onRestart={debugSurface}
       onSurface={debugSurface}
       onDepths={debugDepths}
       onSeek={debugSeek}
@@ -341,12 +352,13 @@ export function SeaIntroV2() {
   }
 
   return (
-    <div className="absolute inset-0">
+    <div data-intro-phase={state} className={state === "depths" ? "relative flex min-h-screen flex-1 flex-col" : "fixed inset-0 overflow-hidden"}>
       {/* Dawn globe: persists across surface -> diving; removed once occluded.
           Keyed by the dive target so a debug target switch rebuilds the path. */}
       {showSurfaceOrDive && !mapOccluded ? (
         <DawnGlobe
           key={diveTarget}
+          departureRef={departureRef}
           clockRef={clockRef}
           phase={state === "diving" ? "diving" : "surface"}
           reducedMotion={reducedMotion}
@@ -354,6 +366,10 @@ export function SeaIntroV2() {
           config={config}
           onMap={(m) => {
             mapRef.current = m;
+            if (m) drawRef.current?.(clockRef.current.progress, true);
+            if (!m && mapOccludedRef.current && diveStartRef.current > 0) {
+              mapRemovedAtRef.current = Math.round(performance.now() - diveStartRef.current);
+            }
           }}
           mapStateRef={mapStateRef}
           rotationPausedRef={rotationPausedRef}
@@ -365,16 +381,12 @@ export function SeaIntroV2() {
       {/* Spatial transition mounts only during the dive, so the idle surface is
           just Mapbox, beacons, and menu chrome. */}
       {showDiveTransition ? (
-        <div
-          className="pointer-events-none absolute inset-0 z-20"
-        >
-          <DiveTransitionScene
-            clockRef={clockRef}
-            centerRef={centerRef}
-            reducedMotion={reducedMotion}
-            config={config}
-          />
-        </div>
+        <DiveTransitionScene
+          clockRef={clockRef}
+          drawRef={drawRef}
+          mapRef={mapRef}
+          config={config}
+        />
       ) : null}
 
       {/* Surface title menu. */}
@@ -414,6 +426,7 @@ export function SeaIntroV2() {
           <div aria-hidden="true" className="absolute inset-0 z-[35] cursor-default" />
           <button
             type="button"
+            ref={skipRef}
             onClick={handleDivingSkip}
             className="absolute right-6 top-6 z-40 rounded-[2px] font-sans text-sm text-ink-2/90 underline-offset-4 transition-colors hover:text-ink hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sonar"
           >
@@ -425,23 +438,26 @@ export function SeaIntroV2() {
         </>
       ) : null}
 
-      {/* Depths: enters beneath the fading transition, in staggered layers. */}
+      {/* Measure once behind the globe. The water reveals this same DOM. */}
       {showDepthsLayer ? (
         <div
-          className="absolute inset-0 z-10 flex flex-col"
+          inert={state === "diving"}
+          aria-hidden={state === "diving"}
+          className="relative z-10 flex min-h-screen flex-1 flex-col bg-paper"
           style={
-            arrival === "reduced"
+            state === "diving" && !mapOccluded
+              ? { visibility: "hidden" }
+              : arrival === "reduced" && !reducedMotion
               ? {
                   opacity: 1,
-                  animation: `seaIntroFade ${config.timing.reducedMotionCrossfadeMs}ms ${EASE}`,
+                  animation: `seaIntroFade ${config.timing.skipFadeMs}ms ${EASE}`,
                 }
               : undefined
           }
         >
           <HomeScene
             onReplay={introCapable ? handleReplay : undefined}
-            entrance={arrival === "dive" && !reducedMotion}
-            showParticleField={state === "depths"}
+            showParticleField={startDepthsParticles}
             showAmbientThoughts={state === "depths"}
           />
         </div>
