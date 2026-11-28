@@ -7,6 +7,7 @@ export default createMiddleware(routing);
 export const config = {
   matcher: [
     "/",
+    "/lab/ocean",
     "/((?!api|trpc|_next|_vercel|lab|.*\\..*).*)",
   ],
 };
